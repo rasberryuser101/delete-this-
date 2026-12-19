@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checkTurnEgress, DEFAULT_STOP_GB, FAILURE_ALERT_AFTER, GB, monthDates, monthKey, nextState, parseEgress, publicStatus, stopBytes, turnQuery, verdict, type GuardState } from '../worker/costGuard';
+import { checkTurnEgress, relayAllowed, DEFAULT_STOP_GB, FAILURE_ALERT_AFTER, GB, monthDates, monthKey, nextState, parseEgress, publicStatus, stopBytes, turnQuery, verdict } from '../worker/costGuard';
 
 const OCT = Date.UTC(2026, 9, 15, 12), NOV = Date.UTC(2026, 10, 1, 0, 17);
 const env = { CF_ANALYTICS_TOKEN: 'secret-token', CF_ACCOUNT_ID: '1d9ff15d990a099917629e78579650c6' };
@@ -45,12 +45,23 @@ describe('Kostenbremse', () => {
     expect(state).toMatchObject({ paused: false, monitor: 'no-token', failures: 0 });
     expect(publicStatus(state, OCT, {})).toEqual({ paused: false, reason: null, monitor: 'no-token' });
   });
-  it('wiederholte Abfragefehler pausieren nicht, sondern melden nach sechs Stunden "failing"', () => {
-    let state: GuardState | undefined = nextState(undefined, OCT, { ok: true, egressBytes: 1 }, env);
-    for (let i = 1; i < FAILURE_ALERT_AFTER; i++) { state = nextState(state, OCT + i * 3_600_000, { ok: false, reason: 'error' }, env); expect(state.monitor).toBe('ok'); }
-    state = nextState(state, OCT + 6 * 3_600_000, { ok: false, reason: 'error' }, env);
-    expect(state).toMatchObject({ paused: false, monitor: 'failing', failures: 6 });
-    expect(nextState(state, OCT + 7 * 3_600_000, { ok: true, egressBytes: 2 }, env)).toMatchObject({ monitor: 'ok', failures: 0 });
+  it('warns on the first failure and stops issuing credentials after two misses or a stale cron', () => {
+    const hour = 3_600_000;
+    const good = nextState(undefined,OCT,{ok:true,egressBytes:1},env);
+    const once = nextState(good,OCT+hour,{ok:false,reason:'error'},env);
+    expect(once.monitor).toBe('delayed');
+    expect(relayAllowed(once,OCT+hour,env)).toBe(true);
+    const stopped = nextState(once,OCT+FAILURE_ALERT_AFTER*hour,{ok:false,reason:'error'},env);
+    expect(stopped.monitor).toBe('failing');
+    expect(stopped.lastSuccess).toBe(OCT);
+    expect(relayAllowed(stopped,OCT+2*hour,env)).toBe(false);
+    expect(publicStatus(good,OCT+24*hour,env).monitor).toBe('stale');
+    expect(relayAllowed(good,OCT+2*hour,env)).toBe(false);
+    expect(relayAllowed(undefined,OCT,env)).toBe(false);
+    expect(relayAllowed(good,OCT,{})).toBe(false);
+    const recovered = nextState(stopped,OCT+3*hour,{ok:true,egressBytes:2},env);
+    expect(relayAllowed(recovered,OCT+3*hour,env)).toBe(true);
+    expect(relayAllowed(recovered,NOV,env)).toBe(false);
   });
   it('fragt kontoweit TURN-Egress des laufenden UTC-Monats ab und gibt kein Token preis', async () => {
     expect(monthDates(Date.UTC(2026, 0, 1, 0, 30))).toEqual({ dateFrom: '2026-01-01', dateTo: '2026-01-01' });

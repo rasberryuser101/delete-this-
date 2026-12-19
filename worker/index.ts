@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { consume, rateRule, TURN_TTL, TURN_COOLDOWN_MS, type Counter } from './limits';
-import { checkTurnEgress, nextState, publicStatus, verdict, manualKill, MANUAL_MESSAGE, PAUSE_MESSAGE, TURN_PAUSE_MESSAGE, type CheckResult, type GuardState, type Verdict } from './costGuard';
+import { ipKey as hmacIpKey, IP_SALT_MISSING_MESSAGE } from './ipKey';
+import { checkTurnEgress, relayAllowed, nextState, publicStatus, verdict, manualKill, MANUAL_MESSAGE, PAUSE_MESSAGE, TURN_PAUSE_MESSAGE, type CheckResult, type GuardState, type Verdict } from './costGuard';
 
 type Env = {
   ROOMS: DurableObjectNamespace<Lobby>;
@@ -19,6 +20,8 @@ type Env = {
   /** Secret, API token with only Account Analytics: Read. Optional. */
   CF_ANALYTICS_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
+  /** Secret for the HMAC-SHA-256 IP keys of the RateGate counters. Required: without it lobbies fail closed. */
+  IP_HASH_SALT?: string;
 };
 type Role = 'HOST' | 'GUEST';
 type Member = { id: string; role: Role; approved: boolean; ip: string; accessToken: string; window: number; count: number; lastTurn?: number };
@@ -57,13 +60,17 @@ async function turnCredentials(request: Request, env: Env, url: URL): Promise<Re
   if (env.ENTRY_LIMIT) try { if (!(await env.ENTRY_LIMIT.limit({ key: `turn:${ip}` })).success) return reply({ error: 'Zu viele Versuche.' }, 429); } catch { /* Durable limit remains authoritative. */ }
   const body = await smallBody(request);
   if (!body || Object.keys(body).some(k => !['code','id','token'].includes(k)) || typeof body.code !== 'string' || !/^[A-HJ-NP-Z2-9]{10}$/.test(body.code) || typeof body.id !== 'string' || !IDENT.test(body.id) || typeof body.token !== 'string' || !/^[\da-f-]{36}$/.test(body.token)) return deny();
-  const paused = await currentVerdict(env);
+  const stored = await guardState(env);
+  const paused = verdict(stored, Date.now(), env);
   if (paused.paused) return pausedReply(paused);
   const room = env.ROOMS.get(env.ROOMS.idFromName(body.code));
   const ticket = json({ id: body.id, token: body.token });
   const allowed = await room.fetch('https://room.internal/turn-access', { method: 'POST', body: ticket });
   if (!allowed.ok) return reply({ error: 'Nicht freigegeben oder zu viele Versuche.' }, allowed.status === 429 ? 429 : 403);
   if (!env.TURN_KEY_ID || !env.TURN_KEY_TOKEN) return reply({ iceServers: stun, expiresIn: 60 });
+  if (!relayAllowed(stored, Date.now(), env)) {
+    return reply({ paused: true, error: 'Verbrauchsmessung ausstehend. Bis zur nächsten Messung sind nur direkte Verbindungen möglich.' }, 503);
+  }
   // HTTP and WebSocket can take different network paths on the same device.
   // Authenticate the active, approved socket ticket; keep its original IP hash
   // for the abuse budget so changing the HTTP address cannot reset that budget.
@@ -103,7 +110,7 @@ export default {
     if (url.pathname === '/api/status') {
       // Minimal and public: no usage numbers, no secrets.
       const stored = manualKill(env) ? undefined : await guardState(env);
-      return reply({ turn: !!env.TURN_KEY_ID && !!env.TURN_KEY_TOKEN, ...publicStatus(stored, Date.now(), env) });
+      return reply({ turn: !!env.TURN_KEY_ID && !!env.TURN_KEY_TOKEN, ...(env.TURN_KEY_ID && env.TURN_KEY_TOKEN ? { relayAvailable: relayAllowed(stored, Date.now(), env) } : {}), ...publicStatus(stored, Date.now(), env) });
     }
     if (url.pathname === '/api/turn') {
       try { return await turnCredentials(request, env, url); } catch { return reply({ error: 'Fotoverbindung derzeit nicht verfügbar.' }, 503); }
@@ -112,10 +119,12 @@ export default {
     if (!code || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket' || request.headers.get('Origin') !== url.origin) return url.pathname.startsWith('/api/') ? deny() : env.ASSETS.fetch(request);
     const role = url.searchParams.get('role');
     if (role !== 'HOST' && role !== 'GUEST') return deny();
-    // v2 requires separate RTC photo and game channels. Older open tabs must
+    // v3 carries round passes and a private reconnect header. Older tabs must
     // reload instead of waiting for controls that are no longer sent over WS.
-    if (url.searchParams.get('protocol') !== '2') return rejectSocket('Diese Spielversion ist veraltet. Bitte die Seite auf beiden Geräten neu laden und eine neue Lobby erstellen.');
-    if ((url.searchParams.get('ticket') || '').length > 80) return deny();
+    if (url.searchParams.get('protocol') !== '3') return rejectSocket('Diese Spielversion ist veraltet. Bitte die Seite auf beiden Geräten neu laden und eine neue Lobby erstellen.');
+    if (url.searchParams.has('ticket')) return deny();
+    const offered = request.headers.get('Sec-WebSocket-Protocol');
+    if (offered && (role !== 'HOST' || !/^dt-v3, *resume\.[a-f0-9-]{72}$/.test(offered))) return deny();
     if (manualKill(env)) return rejectSocket(MANUAL_MESSAGE);
     // Monthly cost pause: no new lobbies. Existing lobbies (guests, host
     // reconnect with its ticket) may finish; the Lobby object decides.
@@ -132,7 +141,10 @@ export default {
         // Continue with the persistent RateGate limiter below.
       }
     }
-    const ipKey = await hash(`${env.TURN_KEY_TOKEN || 'local-dev'}|${ip}`);
+    // Persistent counters only see an HMAC of the IP with the dedicated secret.
+    // No fixed fallback salt: without IP_HASH_SALT, creating and joining fail closed.
+    const ipKey = await hmacIpKey(env, ip);
+    if (!ipKey) { console.error('IP_HASH_SALT fehlt: neue Lobby-Verbindungen werden abgelehnt.'); return rejectSocket(IP_SALT_MISSING_MESSAGE); }
     try {
       const allowed = await env.RATE.get(env.RATE.idFromName(ipKey)).fetch('https://rate/attempt', { method: 'POST', body: role });
       if (allowed.status === 429) {
@@ -141,7 +153,7 @@ export default {
       }
       if (!allowed.ok) return rejectSocket('Der Lobby-Dienst ist vorübergehend nicht verfügbar. Bitte später erneut versuchen.');
       const room = env.ROOMS.get(env.ROOMS.idFromName(code));
-      return await room.fetch(new Request(`https://room.internal/join?role=${role}&ticket=${encodeURIComponent(url.searchParams.get('ticket') || '')}&ip=${ipKey}${monthlyPause ? '&paused=1' : ''}`, request));
+      return await room.fetch(new Request(`https://room.internal/join?role=${role}&ip=${ipKey}${monthlyPause ? '&paused=1' : ''}`, request));
     } catch {
       return rejectSocket('Der Lobby-Dienst konnte nicht gestartet werden. Bitte später erneut versuchen oder den Betreiber informieren.');
     }
@@ -155,7 +167,7 @@ export default {
   }
 };
 
-/** Salted IP hashes only; fixed windows, no photo or game storage. */
+/** HMAC IP keys only; fixed windows, no photo or game storage. */
 export class RateGate extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const role = await request.text();
@@ -181,7 +193,7 @@ export class RateGate extends DurableObject<Env> {
     await this.ctx.storage.put('guard', next);
     // Transitions only, without numbers, tokens or IPs.
     if (next.paused && !(prev?.paused && prev.month === next.month)) console.warn('Kostenbremse: monatliche TURN-Grenze erreicht, neue Lobbys und TURN pausiert bis Monatsende (UTC).');
-    if (next.monitor === 'failing' && prev?.monitor !== 'failing') console.warn('Kostenbremse: Analytics-Abfrage scheitert seit mehreren Stunden; Spiel läuft weiter, TURN_DAILY_LIMIT bleibt aktiv.');
+    if (next.monitor === 'failing' && prev?.monitor !== 'failing') console.warn('Kostenbremse: Analytics-Abfrage wiederholt fehlgeschlagen. Neue TURN-Zugänge pausieren.');
     return next;
   }
 }
@@ -217,17 +229,19 @@ export class Lobby extends DurableObject<Env> {
       });
       return accepted ? reply({ rateKey: member.ip }) : new Response(null, { status: 429 });
     }
-    const url = new URL(request.url), role = url.searchParams.get('role'), ticket = url.searchParams.get('ticket') || '';
+    const url = new URL(request.url), role = url.searchParams.get('role'), ticket = request.headers.get('Sec-WebSocket-Protocol')?.split('resume.')[1] ?? '';
     if (role !== 'HOST' && role !== 'GUEST') return deny();
     if (this.sockets.size >= 24) return rejectSocket('Diese Lobby ist voll. Bitte den Host kontaktieren.');
     let hostToken = '';
     if (role === 'HOST') {
       if (this.host()) return rejectSocket('Die Lobby ist bereits geöffnet. Bitte zur bestehenden Lobby zurückkehren.');
       const saved = await this.ctx.storage.get<{ hash: string; created: number }>('host');
-      if (saved && Date.now() - saved.created < 8 * 3_600_000 && (!ticket || await hash(ticket) !== saved.hash)) return rejectSocket('Dieser Lobbycode ist bereits vergeben. Bitte eine neue Lobby erstellen.');
+      const matches = !!(saved && ticket && Date.now() - saved.created < 8 * 3_600_000 && await hash(ticket) === saved.hash);
+      if (ticket && !matches) return rejectSocket('Die Lobby ist abgelaufen. Bitte eine neue Lobby erstellen.');
+      if (saved && !matches && Date.now() - saved.created < 8 * 3_600_000) return rejectSocket('Dieser Lobbycode ist bereits vergeben. Bitte eine neue Lobby erstellen.');
       // Monthly cost pause: only the original host may reopen its own lobby.
-      if (url.searchParams.get('paused') === '1' && !(saved && ticket && await hash(ticket) === saved.hash)) return rejectSocket(PAUSE_MESSAGE);
-      if (saved && ticket && await hash(ticket) === saved.hash) hostToken = ticket;
+      if (url.searchParams.get('paused') === '1' && !matches) return rejectSocket(PAUSE_MESSAGE);
+      if (matches) hostToken = ticket;
       else { hostToken = `${crypto.randomUUID()}${crypto.randomUUID()}`; await this.ctx.storage.put('host', { hash: await hash(hostToken), created: Date.now() }); await this.ctx.storage.setAlarm(Date.now() + 8 * 3_600_000); }
     } else if (!this.host()) return rejectSocket('Lobby nicht gefunden. Bitte den Link prüfen und den Host bitten, die Lobby geöffnet zu lassen.');
     const pair = new WebSocketPair(); const [client, server] = Object.values(pair);
@@ -237,7 +251,7 @@ export class Lobby extends DurableObject<Env> {
     send(server, { type: 'welcome', id: member.id, accessToken: member.accessToken, ...(role === 'HOST' ? { hostToken } : {}) });
     if (role === 'GUEST') { const host = this.host()!; send(host, { type: 'peer-joined', id: member.id }); send(server, { type: 'peer-joined', id: this.member(host).id }); }
     else for (const guest of this.guests()) { const m = this.member(guest); guest.serializeAttachment({ ...m, approved: false }); send(server, { type: 'peer-joined', id: m.id }); send(guest, { type: 'peer-joined', id: member.id }); }
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers: ticket ? { "Sec-WebSocket-Protocol": "dt-v3" } : {} });
   }
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     if (typeof message !== 'string' || message.length > 32_768) { ws.close(1009, 'Zu groß'); return; }

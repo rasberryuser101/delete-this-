@@ -11,8 +11,10 @@ const bin = fileURLToPath(new URL('../node_modules/.bin/wrangler', import.meta.u
 const preload = fileURLToPath(new URL('./local-test-network.cjs', import.meta.url));
 const stateDir = await mkdtemp(join(tmpdir(), 'delete-this-worker-'));
 let logs = '';
-const spawnWorker = (port, extra = [], dir = stateDir) => {
-  const child = spawn(bin, ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', dir, '--log-level', 'error', ...extra], { env: { ...process.env, NODE_OPTIONS: `--require=${preload}`, WRANGLER_SEND_METRICS: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
+// Zufälliger Test-Salt pro Lauf (kein echtes Secret). Ohne IP_HASH_SALT lehnt der Worker Lobbys ab.
+const testSalt = randomBytes(32).toString('hex');
+const spawnWorker = (port, extra = [], dir = stateDir, salt = testSalt) => {
+  const child = spawn(bin, ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', dir, '--log-level', 'error', '--var', `IP_HASH_SALT:${salt}`, ...extra], { env: { ...process.env, NODE_OPTIONS: `--require=${preload}`, WRANGLER_SEND_METRICS: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const pipe of [child.stdout, child.stderr]) pipe.on('data', data => { logs += data.toString(); });
   return child;
 };
@@ -28,8 +30,8 @@ async function waitForServer(base = origin, child = worker) {
   }
   throw new Error(`Worker nicht erreichbar: ${logs.slice(-3000)}`);
 }
-async function connect(code, role,ip='127.0.0.1',protocol='2',base=origin) {
-  const ws = new WebSocket(`${base.replace('http:', 'ws:')}/api/lobby/${code}?role=${role}&protocol=${protocol}`, { headers: { Origin: base,'CF-Connecting-IP':ip } });
+async function connect(code, role,ip='127.0.0.1',protocol='3',base=origin,ticket='') {
+  const ws = new WebSocket(`${base.replace('http:', 'ws:')}/api/lobby/${code}?role=${role}&protocol=${protocol}`, ticket ? ['dt-v3', 'resume.' + ticket] : [], { headers: { Origin: base,'CF-Connecting-IP':ip } });
   clients.push(ws);
   const inbox = [];
   ws.on('message', data => inbox.push(JSON.parse(data.toString())));
@@ -83,8 +85,14 @@ try {
   assert.equal((await host.next('route')).data.type, 'CHANNEL_READY');
   guest.ws.send(JSON.stringify({ type: 'route', to: welcome.id, data: { type: 'ICE', candidate: { candidate: 'candidate:1' } } }));
   assert.equal((await host.next('route')).data.type, 'ICE');
-  const other = await connect(otherCode, 'HOST'); await other.next('welcome');
-  other.ws.send(JSON.stringify({ type: 'route', to: joined.id, data: { type: 'CONTROL', requestId: 'x', message: { type: 'ready' } } }));
+  const other = await connect(otherCode, 'HOST');
+  const original = await other.next('welcome');
+  await new Promise(resolve => { other.ws.once('close', resolve); other.ws.close(); });
+  const resumed = await connect(otherCode, 'HOST', '127.0.0.1', '3', origin, original.hostToken);
+  assert.equal(resumed.ws.protocol,'dt-v3');
+  assert.equal((await resumed.next('welcome')).hostToken, original.hostToken);
+  assert.ok(!resumed.ws.url.includes(original.hostToken));
+  resumed.ws.send(JSON.stringify({ type: 'route', to: joined.id, data: { type: 'CONTROL', requestId: 'x', message: { type: 'ready' } } }));
   await new Promise(resolve => setTimeout(resolve, 120));
   assert.equal(guest.inbox.some(m => m.type === 'route'), false, 'Lobbys bleiben voneinander getrennt');
   host.ws.send(JSON.stringify({ type: 'route', to: joined.id, data: { type: 'DENIED' } }));
@@ -109,8 +117,8 @@ try {
   const unusedCode = Array.from(randomBytes(10), byte => alphabet[byte % alphabet.length]).join('');
   const missing = await connect(unusedCode, 'GUEST');
   assert.match((await missing.next('error')).message, /Lobby nicht gefunden/);
-  // Two host attempts above plus eight = the configured hourly limit.
-  for (let i = 0; i < 8; i++) {
+  // Three host attempts above plus seven = the configured hourly limit.
+  for (let i = 0; i < 7; i++) {
     const extra = await connect(Array.from(randomBytes(10), byte => alphabet[byte % alphabet.length]).join(''), 'HOST');
     await extra.next('welcome'); extra.ws.close();
   }
@@ -126,13 +134,26 @@ try {
   const killed = spawnWorker(8898, ['--var', 'KILL_SWITCH:1'], killDir);
   try {
     assert.deepEqual(await (await waitForServer(killOrigin, killed)).json(), { turn: false, paused: true, reason: 'manual', monitor: 'no-token' });
-    const offHost = await connect(code, 'HOST', '127.0.0.1', '2', killOrigin);
+    const offHost = await connect(code, 'HOST', '127.0.0.1', '3', killOrigin);
     assert.match((await offHost.next('error')).message, /vom Betreiber vorübergehend abgeschaltet/);
     assert.equal(offHost.inbox.some(m => m.type === 'welcome'), false, 'Not-Aus: keine neue Lobby');
     const offTurn = await turn(code, joined, {}, '127.0.0.1', killOrigin, killOrigin);
     assert.equal(offTurn.status, 503, 'Not-Aus: kein TURN'); assert.equal((await offTurn.json()).paused, true);
   } finally { await stopWorker(killed); await rm(killDir, { recursive: true, force: true }); }
-  console.log('Cloudflare Worker: Kostenbremse (Status, Cron ohne Token, Not-Aus), 20 Gäste, erneuter Beitritt, Freigabeentzug, Spam-Limits, HTTP-TURN mit aktivem Lobby-Ticket bei unterschiedlichen Netzwerkpfaden, Origin-Prüfung, IP-unabhängiger Cooldown, veraltete Tabs und Isolation geprüft.');
+  // Ohne IP_HASH_SALT: kein fester Ersatz-Salt, Erstellen und Beitreten schlagen mit klarer Meldung fehl.
+  const saltlessDir = await mkdtemp(join(tmpdir(), 'delete-this-nosalt-')), saltlessOrigin = 'http://127.0.0.1:8897';
+  const saltless = spawnWorker(8897, [], saltlessDir, '');
+  try {
+    await waitForServer(saltlessOrigin, saltless);
+    for (const role of ['HOST', 'GUEST']) {
+      const refused = await connect(code, role, '127.0.0.1', '3', saltlessOrigin);
+      assert.match((await refused.next('error')).message, /nicht vollständig eingerichtet/);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(refused.inbox.some(m => m.type === 'welcome'), false, `Ohne IP_HASH_SALT kein Lobbyzugang (${role})`);
+      assert.equal(refused.ws.readyState, WebSocket.CLOSED, 'Abgelehnter Socket wird sofort geschlossen');
+    }
+  } finally { await stopWorker(saltless); await rm(saltlessDir, { recursive: true, force: true }); }
+  console.log('Cloudflare Worker: Kostenbremse (Status, Cron ohne Token, Not-Aus), Abbruch ohne IP_HASH_SALT, 20 Gäste, erneuter Beitritt, Freigabeentzug, Spam-Limits, HTTP-TURN mit aktivem Lobby-Ticket bei unterschiedlichen Netzwerkpfaden, Origin-Prüfung, IP-unabhängiger Cooldown, veraltete Tabs und Isolation geprüft.');
 } finally {
   for (const ws of clients) ws.close();
   await stopWorker(worker);

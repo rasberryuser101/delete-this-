@@ -70,22 +70,16 @@ Ohne dieses Secret ist nur die monatliche Automatik inaktiv. `TURN_DAILY_LIMIT` 
 
 ### Status ablesen: `/api/status`
 
-Öffentlich, ohne Verbrauchszahlen und ohne Secrets, z. B. `{"turn":true,"paused":false,"reason":null,"monitor":"ok"}`.
+Öffentlich, ohne Verbrauchszahlen und ohne Secrets, z. B. `{"turn":true,"relayAvailable":true,"paused":false,"reason":null,"monitor":"ok"}`.
 
 | Feld | Bedeutung |
 | --- | --- |
 | `paused` | `true` = neue Lobbys und TURN sind gesperrt |
 | `reason` | `null`, `"monthly-limit"` (Monatsgrenze erreicht) oder `"manual"` (`KILL_SWITCH`) |
-| `monitor` | `"ok"` letzte Abfrage erfolgreich · `"no-token"` kein `CF_ANALYTICS_TOKEN` gesetzt · `"pending"` in diesem Monat noch keine erfolgreiche Abfrage · `"failing"` sechs oder mehr Abfragen in Folge fehlgeschlagen |
+| `monitor` | `ok` aktuelle Messung · `no-token` Token fehlt · `pending` noch keine Messung im UTC-Monat · `delayed` ein Messfehler · `failing` mindestens zwei Fehler in Folge · `stale` letzter Erfolg mindestens zwei Stunden alt oder Zeitstempel ungültig |
+| `relayAvailable` | Bei konfigurierten TURN-Schlüsseln gibt dieses Feld an, ob die Kostenbremse neue Zugänge zulässt. Weitere Limits gelten zusätzlich. |
 
-### Wenn die Analytics-Abfrage scheitert
-
-Bewusste Entscheidung: **weiterlaufen, nicht still abschalten.** Ein Ausfall der Analytics-API oder ein abgelaufener Token soll nicht monatelang unbemerkt das Spiel abdrehen. Stattdessen:
-
-- Jede fehlgeschlagene Abfrage zählt mit; ab sechs Fehlschlägen in Folge (≈ 6 Stunden) zeigt `/api/status` `"monitor":"failing"`, und der Worker schreibt eine kurze Warnung ohne Zahlen oder Token ins Log (sichtbar mit `npx wrangler tail`).
-- Eine bereits gesetzte Monatspause bleibt bestehen.
-- Als zweite Schranke bleibt `TURN_DAILY_LIMIT` = 500 aktiv: höchstens 500 TURN-Zugangsausgaben pro festem 24-Stunden-Fenster für die gesamte Installation. Ein Spielabend mit 8 Personen braucht je nach Dauer grob 10 bis 100 davon (eine pro Gerät und Verbindungsaufbau, Erneuerung alle 20 Minuten).
-- Wer lieber „im Zweifel aus“ möchte: bei `"failing"` per `KILL_SWITCH` = `1` abschalten.
+Neue TURN-Zugänge erfordern eine erfolgreiche Messung im laufenden UTC-Monat, die weniger als zwei Stunden alt ist. Ein einzelner Fehler bei frischem Messwert wird toleriert. Bei zwei Fehlern pausiert die Ausgabe bis zur nächsten erfolgreichen Messung. Das betrifft auch den Monatswechsel bis zur ersten Messung. Direktverbindungen bleiben bei reinen Messproblemen möglich. Bestehende Verbindungen können weiterhin Kosten verursachen.
 
 ### Ehrlicher Hinweis
 
@@ -108,7 +102,8 @@ Das sind Schätzungen, keine Messwerte. WebRTC-Verpackung, Bestätigungen, Wiede
 - Eine Ablehnung betrifft nur diesen Versuch. Erneute Anfrage ist möglich. Bewusst über „Spieler entfernen“ entfernte Identitäten bleiben für die betreffende Lobby gesperrt.
 - Server trennt entfernte/abgelehnte Gäste und entzieht die Freigabe; kein nachträglicher Spielstand oder neuer Relay-Zugang.
 - Vor der Raumverwaltung: höchstens 30 Verbindungsversuche pro Minute/IP/Cloudflare-Standort. Diese schnelle Schranke ist näherungsweise, keine weltweite exakte Abrechnung.
-- Danach zentral pro pseudonymisierter IP-Kennung: 10 Hostversuche, 40 Gastversuche, 90 TURN-Anforderungen je Stundenfenster. Geteilte WLANs teilen diese Schranke; nicht dauernd neu laden.
+- Diese Edge-Schranke (Cloudflare Rate Limiting, Binding `ENTRY_LIMIT`) bekommt die IP-Adresse selbst als Zählschlüssel und wertet sie nur im Ein-Minuten-Fenster aus.
+- Danach zentral pro pseudonymisierter IP-Kennung: 10 Hostversuche, 40 Gastversuche, 90 TURN-Anforderungen je Stundenfenster. Geteilte WLANs teilen diese Schranke; nicht dauernd neu laden. Ab 7.2.2 ist die IP-Kennung ein HMAC-SHA-256 der IP mit dem eigenen Worker-Secret `IP_HASH_SALT` (vorher ein SHA-256 mit dem TURN-Token bzw. einem festen Ersatzwert). **Fehlt `IP_HASH_SALT`, lehnt der Worker neue Lobbys und Beitritte ab** (fail closed). Einrichten: **Workers & Pages → delete-this → Settings → Variables and Secrets → Add** → Typ **Secret**, Name `IP_HASH_SALT`, Wert z. B. aus `openssl rand -hex 32` → **Deploy**, oder `npx wrangler secret put IP_HASH_SALT`.
 - Ab Version 6.3.1 zeigt eine erreichte Lobby-Schutzschranke die verbleibende Wartezeit statt „Lobby nicht gefunden“. Fehlversuche verlängern das feste Stundenfenster nicht. Abgelehnte Verbindungen erhalten nur eine Fehlermeldung und werden sofort geschlossen, ohne Lobbyzugang. „Erneut versuchen“ funktioniert auch nach fehlgeschlagener Host-Erstellung. Alte statische Hosting-Adressen ohne Lobby-Dienst werden gesondert erkannt.
 - Je Verbindung maximal 1200 Host- bzw. 160 Gastnachrichten/Minute, höchstens 32 KiB Text. Auch fehlerhafte Nachrichten zählen. Binärnachrichten werden abgewiesen.
 - Relay-Zugänge nur bei anstehendem Verbindungsaufbau für Hosts und freigegebene Gäste. Eine leere Host-Lobby fordert keine Zugangsdaten an. Die Ausgabe läuft als kleiner POST zum Worker, mit maximal 1 KiB Körper, Origin-Prüfung und einem zufälligen Ticket im RAM. Ticket, aktive Freigabe und Lobby-Verbindung müssen passen; nach der Credential-API-Antwort wird die Freigabe erneut geprüft. Ab 7.2.1 darf die HTTP-Anfrage eine andere IP-Adresse nutzen als die Lobby-Verbindung. Für das Missbrauchslimit gilt weiterhin deren ursprüngliche IP-Kennung, unabhängig von der HTTP-Adresse. Ausgabe höchstens einmal/Minute/Verbindung. Gültigkeit 30 Minuten, normale Erneuerung nach 20 Minuten nur bei vorhandenen WebRTC-Verbindungen. Kein dauerhafter API-Aufruf im Lobby-Durable-Object: Es kann während des externen Abrufs ruhen.

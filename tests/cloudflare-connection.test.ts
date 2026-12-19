@@ -103,7 +103,7 @@ it.each([0, 150])('wartet auf beide Datenkanäle (Gast %i ms später) und übert
   const guest = new CloudflareLobby({ code: 'ABCDEFGH23', role: 'PLAYER', name: 'Gast', expectedHostKey: host.session.publicKey, authorize: () => {}, canPhoto: () => true }, await makeIdentity('guest'));
   sessions.push(guest); await guest.start();
   await vi.waitFor(() => expect(joined).toHaveBeenCalledWith('guest'));
-  expect([...webSockets.values()].every(ws => ws.protocol === '2')).toBe(true);
+  expect([...webSockets.values()].every(ws => ws.protocol === '3')).toBe(true);
   for (const ws of webSockets.values()) expect(ws.sent.some(m=>m.data?.type==='CHANNEL_READY')).toBe(true);
   const receiveControl = vi.fn(async () => ({ ok: true as const })); host.session.control.onRequest = receiveControl;
   await guest.session.control.request('{"type":"ready"}', { target: 'host' });
