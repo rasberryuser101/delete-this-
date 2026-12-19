@@ -1,5 +1,5 @@
 import { AdmissionGate, APPROVAL_MS, peerCheck, type JoinRequest } from './admission';
-import { activePlayers, allCaptioned, assignCaptions, capacity, chooseWrittenPrompt, configureGame, finishVoting, openSubmissions, photosFor, replacePrompt, skipMajority, skipRound, voteToSkip, writeCaption, writePrompt, isMatchOver, setRoundLimit, rematch, type GameOptions, type RoundLimit, allSubmitted, castVote, createGame, disconnectPlayer, joinPlayer, nextRound, nextReveal, reveal, submitPhoto, displayView, viewFor, type Game, type Mode } from './game';
+import { activePlayers, allCaptioned, assignCaptions, capacity, chooseWrittenPrompt, configureGame, finishVoting, openSubmissions, passPhoto, photosFor, replacePrompt, skipMajority, skipRound, voteToSkip, writeCaption, writePrompt, isMatchOver, setRoundLimit, rematch, type GameOptions, type RoundLimit, allSubmitted, castVote, createGame, disconnectPlayer, joinPlayer, nextRound, nextReveal, reveal, submitPhoto, displayView, viewFor, type Game, type Mode } from './game';
 import { processImage } from './image';
 import { PhotoStore } from './photoStore';
 import { decodeMessage, encodeMessage, type WireMessage } from './protocol';
@@ -10,8 +10,8 @@ import { AVATARS, CUSTOM } from './customization';
 import { isReaction, reactionAllowed, REACTION_SOUNDS, type Reaction } from './party';
 
 type Stage = 'idle'|'search'|'approval'|'connecting'|'connected'|'error';
-export type PlayState = {game:Game|null; role:'HOST'|'PLAYER'|'DISPLAY'|null; you:string; roomCode:string; hostKey:string; busy:boolean; status:string; error:string; countdown:number; progress:number; images:Record<string,string>; requests:JoinRequest[]; displays:{id:string;name:string;connected:boolean}[]; stage:Stage; diagnostic:string; check:string; online:boolean; reaction:{id:string;emoji:Reaction}|null; autoReveal:boolean};
-const initial = (): PlayState => ({game:null,role:null,you:'host',roomCode:'',hostKey:'',busy:false,status:'',error:'',countdown:0,progress:0,images:{},requests:[],displays:[],stage:'idle',diagnostic:'',check:'',online:true,reaction:null,autoReveal:true});
+export type PlayState = {preview:string; uncertain:boolean; game:Game|null; role:'HOST'|'PLAYER'|'DISPLAY'|null; you:string; roomCode:string; hostKey:string; busy:boolean; status:string; error:string; countdown:number; progress:number; images:Record<string,string>; requests:JoinRequest[]; displays:{id:string;name:string;connected:boolean}[]; stage:Stage; diagnostic:string; check:string; online:boolean; reaction:{id:string;emoji:Reaction}|null; autoReveal:boolean};
+const initial = (): PlayState => ({preview:"",uncertain:false,game:null,role:null,you:'host',roomCode:'',hostKey:'',busy:false,status:'',error:'',countdown:0,progress:0,images:{},requests:[],displays:[],stage:'idle',diagnostic:'',check:'',online:true,reaction:null,autoReveal:true});
 const message = (e:unknown) => e instanceof Error ? e.message : 'Das hat leider nicht geklappt.';
 type Dependencies = {session:(options:LobbyOptions)=>LobbySession|Promise<LobbySession>; process:typeof processImage; receive:typeof receivePhoto; sound:(s:Sound)=>void};
 
@@ -30,7 +30,10 @@ export class GameController {
   private allowed = new Map<string,string>();
   private gate = new AdmissionGate(requests => this.patch({requests}));
   private photos = new PhotoStore();
-  private ownSubmission:{id:string;blob:Blob}|null=null;
+  private offlineUntil=0;
+  private expiry?: ReturnType<typeof setTimeout>;
+  private previewStore=new PhotoStore();
+  private pausedByHost=false;
   private used:string[] = [];
   private lifetime = new AbortController();
   private round = new AbortController();
@@ -57,16 +60,44 @@ export class GameController {
   clearError = () => this.patch({error:''});
   fail = (e:unknown) => {this.patch({error:message(e),status:'',busy:false});this.deps.sound('error');};
   private checkName(name:string) { if(!name.trim()) throw new Error('Bitte zuerst einen Namen eingeben.'); return name.trim().slice(0,30); }
-  private clearPhotos() {clearTimeout(this.promptTimer);clearTimeout(this.revealTimer);this.round.abort(); this.round=new AbortController(); this.photos.clear();this.ownSubmission=null;this.session?.clearTransfers?.();this.receiving.clear();this.distributing.clear();this.delivered.clear();this.reactionTimes.clear();this.lastReactionAt=-Infinity;clearTimeout(this.reactionTimer);this.patch({images:{},progress:0,reaction:null,busy:false});}
+  private clearPhotos() {clearTimeout(this.promptTimer);clearTimeout(this.revealTimer);this.round.abort(); this.round=new AbortController(); this.photos.clear();this.clearPreview();this.pausedByHost=false;this.session?.clearTransfers?.();this.receiving.clear();this.distributing.clear();this.delivered.clear();this.reactionTimes.clear();this.lastReactionAt=-Infinity;clearTimeout(this.reactionTimer);this.patch({images:{},progress:0,reaction:null,busy:false});}
   private put(id:string,blob:Blob) {this.photos.put(id,blob);this.patch({images:this.photos.urls()});}
   leave = () => {
+    this.cancelExpiry();
     this.epoch++; this.lifetime.abort();this.lifetime=new AbortController();
     this.cancelJoin?.();this.cancelJoin=undefined;clearTimeout(this.timer);clearTimeout(this.countdownTimer);clearInterval(this.poll);
     this.gate.clear();this.allowed.clear();this.used=[];this.host='';this.displays.clear();this.synced.clear();this.syncQueued.clear();
     const session=this.session;this.session=null; if(session) void session.room.leave().catch(()=>{});
     this.clearPhotos();this.state=initial();this.listeners.forEach(fn=>fn());
   };
-  private updateDisplays(){this.patch({displays:[...this.displays].map(([id,d])=>({id,...d}))});}
+  private updateDisplays(){
+    const displays=[...this.displays].map(([id,d])=>({id,...d}));
+    this.patch({displays});
+    const game=this.state.game;
+    if(!game)return;
+    this.patch({game:{...game,screens:displays.map(d=>d.name)}});
+    for(const player of game.players)if(player.connected&&player.id!=='host')this.queueSync(player.id);
+    for(const display of displays)if(display.connected)this.queueSync(display.id);
+  }
+  private cancelExpiry() {
+    clearTimeout(this.expiry);
+    this.offlineUntil=0;
+  }
+  private disconnected() {
+    if(!this.offlineUntil) {
+      this.offlineUntil=Date.now()+90_000;
+      this.expiry=setTimeout(this.checkExpiry,90_000);
+    }
+    this.patch({online:false,busy:false,status:'Verbindung unterbrochen. Fotos ausgeblendet.'});
+  }
+  checkExpiry = () => {
+    if(!this.offlineUntil || Date.now()<this.offlineUntil)return;
+    // Keep only the connection identity, never stale round content. A live
+    // session can still recover its seat via an authoritative fresh sync.
+    this.cancelExpiry();
+    this.clearPhotos();
+    this.patch({game:null,online:false,status:'Fotos entfernt. Warte auf aktuellen Spielstand …'});
+  };
   private async send(id:string,msg:WireMessage) {
     const session=this.session; if(!session) throw new Error('Verbindung beendet.');
     return withDeadline(signal=>session.control.request(encodeMessage(msg),{target:id,signal,timeoutMs:5_000,...(msg.type==='reaction'?{acknowledge:false}:{})}),7_000,this.lifetime.signal);
@@ -94,6 +125,7 @@ export class GameController {
   private publish(game:Game) {
     const previous=this.state.game;
     if(game.roundId!==previous?.roundId || game.phase==='result') this.clearPhotos();
+    else if(game.phase!=='submit'||game.photos.some(p=>p.ownerId===this.state.you)) this.clearPreview();
     if(!game.reactionsEnabled){clearTimeout(this.reactionTimer);this.patch({reaction:null});}
     this.patch({game,countdown:0,...(game.phase==='lobby'||game.roundId!==previous?.roundId?{autoReveal:game.autoReveal}:{})});
     for(const player of game.players) if(player.id!=='host'&&player.connected) this.queueSync(player.id);
@@ -113,11 +145,12 @@ export class GameController {
         const game=this.state.game;
         if(remote.role==='DISPLAY'&&game?.mode!=='PARTY')throw new Error('Displays nur mit gemeinsamem Bildschirm.');
         const existing=game?.players.some(p=>p.id===id)||this.displays.has(id);
-        if(epoch!==this.epoch||(!existing&&remote.role!=='DISPLAY'&&(!['lobby','result'].includes(game?.phase??'')||this.state.countdown))||(remote.role==='DISPLAY'?this.displays.size>=3&&!existing:!!game&&(game.players.filter(p=>!p.spectator&&!p.removed).length>=capacity(game.mode)||this.allowed.size-this.displays.size>=capacity(game.mode)-(game.players[0].spectator?0:1))&&!existing))throw new Error('Lobby geschlossen oder voll.');
+        if(epoch!==this.epoch||(!existing&&(!['lobby','result'].includes(game?.phase??'')||this.state.countdown))||(remote.role==='DISPLAY'?this.displays.size>=3&&!existing:!!game&&(game.players.filter(p=>!p.spectator&&!p.removed).length>=capacity(game.mode)||this.allowed.size-this.displays.size>=capacity(game.mode)-(game.players[0].spectator?0:1))&&!existing))throw new Error('Lobby geschlossen oder voll.');
         await this.gate.request(id,remote.name!,remote.role==='DISPLAY'?'DISPLAY':'PLAYER',remote.check);
         const current=this.state.game;
+        if(this.state.countdown||!['lobby','result'].includes(current?.phase??''))throw new Error('Runde läuft bereits.');
         if(epoch!==this.epoch||!current||(!existing&&remote.role==='PLAYER'&&(!['lobby','result'].includes(current.phase)||this.state.countdown||current.players.filter(p=>!p.spectator&&!p.removed).length>=capacity(current.mode)||this.allowed.size-this.displays.size>=capacity(current.mode)-(current.players[0].spectator?0:1))))throw new Error('Lobby geschlossen oder voll.');
-        if(remote.role==='DISPLAY'){if(this.displays.size>=3&&!existing)throw new Error('Zu viele Displays.');this.displays.set(id,{name:remote.name!,connected:false});}
+        if(remote.role==='DISPLAY'){if(this.displays.size>=3&&!existing)throw new Error('Zu viele Displays.');this.displays.set(id,{name:remote.name!,connected:false});this.updateDisplays();}
         this.allowed.set(id,remote.name!);
       },onJoinError:(id)=>{if(epoch!==this.epoch)return;this.gate.decide(id,false,'Verbindungsversuch beendet.');if(!this.state.game?.players.some(p=>p.id===id)) this.allowed.delete(id);}});
       if(epoch!==this.epoch){void session.room.leave().catch(()=>{});return;}
@@ -150,14 +183,14 @@ export class GameController {
       const arm=(ms:number,text:()=>string)=>{clearTimeout(this.timer);this.timer=setTimeout(()=>rejectJoin(new Error(text())),ms);};
       this.cancelJoin=()=>rejectJoin(new Error('Beitritt abgebrochen.'));
       let transportFailed=false;
-      const session=await this.deps.session({code,role:guestRole,name:clean,signal:this.lifetime.signal,expectedHostKey,onStatus:status=>{if(epoch===this.epoch)this.patch({status,...(status.includes('fehlgeschlagen')?{online:false}:status==='Verbunden'||status==='Wieder verbunden'?{online:true}:{})});},canPhoto:(...args)=>this.canPhoto(...args),
+      const session=await this.deps.session({code,role:guestRole,name:clean,signal:this.lifetime.signal,expectedHostKey,onStatus:status=>{if(epoch===this.epoch)this.patch({status,...(status.includes('fehlgeschlagen')?{online:false}:{})});},canPhoto:(...args)=>this.canPhoto(...args),
         authorize:(id,remote)=>{if(remote.publicKey)this.patch({hostKey:remote.publicKey});if(this.host&&this.host!==id)throw new Error('Anderer Host.');this.host=id;},
         onStage:(stage)=>{if(epoch!==this.epoch||this.state.stage==='connected')return;if(stage==='connecting'){this.patch({stage:'connecting',status:'Freigegeben. Verbinde …'});arm(JOIN_TIMEOUT_MS,()=>this.session?.connectionError?.()??NETWORK_ERROR);return;}this.patch({stage:'approval',status:'Anfrage angekommen. Der Host muss dich freigeben.'});arm(APPROVAL_MS+10_000,()=> 'Keine Freigabe erhalten. Bitte den Host fragen und erneut beitreten.');},
-        onJoinError:(id,error)=>{if(epoch!==this.epoch)return;transportFailed=true;if(this.state.stage==='connected'){if(error.includes('abgelehnt')){this.leave();this.fail(new Error('Du wurdest aus der Lobby entfernt.'));}else this.patch({online:false,busy:false,status:'Verbindung unterbrochen. Erneut verbinden …'});return;}if(id===this.host)rejectJoin(new Error(error.includes('abgelehnt')?error:NETWORK_ERROR));}
+        onJoinError:(id,error)=>{if(epoch!==this.epoch)return;transportFailed=true;if(this.state.stage==='connected'){if(error.includes('abgelehnt')){this.leave();this.fail(new Error('Du wurdest aus der Lobby entfernt.'));}else this.disconnected();return;}if(id===this.host)rejectJoin(new Error(error.includes('abgelehnt')?error:NETWORK_ERROR));}
       });
       if(epoch!==this.epoch){void session.room.leave().catch(()=>{});return;}
       this.session=session;this.patch({check:session.publicKey?session.publicKey.slice(-12).toUpperCase():peerCheck(session.selfId)});this.attach(session,epoch);
-      session.room.onPeerJoin=id=>{if(epoch!==this.epoch||id!==this.host)return;if(this.state.stage==='connected'){this.patch({online:true,status:'Wieder verbunden'});void this.send(this.host,this.ready()).catch(()=>{});}else resolveJoin();};
+      session.room.onPeerJoin=id=>{if(epoch!==this.epoch||id!==this.host)return;if(this.state.stage==='connected'){this.checkExpiry();this.patch({status:'Spielstand wird abgeglichen …'});void this.send(this.host,this.ready()).catch(()=>{});}else resolveJoin();};
       arm(JOIN_TIMEOUT_MS,()=>transportFailed?NETWORK_ERROR:session.relayCount()===0?'Kein Lobby-Dienst erreichbar. Internet, VPN oder Inhaltsblocker prüfen.':CONNECTION_ERROR);
       this.startPolling(epoch);
       try {await joined;} finally {clearTimeout(this.timer);this.cancelJoin=undefined;}
@@ -187,7 +220,7 @@ export class GameController {
           this.publish(disconnectPlayer(game,id));this.settleRound();
           this.patch({status:'Ein Gerät ist offline. Ihr könnt weiterspielen oder die Runde überspringen.'});
         }
-      } else if(id===this.host) this.patch({online:false,busy:false,status:'Host-Verbindung unterbrochen. Warte auf Wiederverbindung …'});
+      } else if(id===this.host) this.disconnected();
     };
   }
   private startPolling(epoch:number) {
@@ -201,9 +234,14 @@ export class GameController {
       if(this.displays.has(id)&&msg.type!=='ready')throw new Error('Display darf keine Spieleraktionen ausführen.');
       if(msg.type==='ready') {
         const game=this.state.game!;
-        if(msg.roundId===game.roundId&&msg.heldPhotos){const allowed=new Set([...photosFor(game,id),...game.photos.filter(p=>p.ownerId===id)].map(p=>p.id));const held=this.delivered.get(id)??new Set<string>();for(const photo of msg.heldPhotos)if(allowed.has(photo))held.add(photo);this.delivered.set(id,held);}
+        if(this.receiving.has(id))throw new Error('Foto wird noch verarbeitet.');
+        if(msg.roundId===game.roundId&&msg.heldPhotos){const allowed=new Set([...photosFor(game,id),...game.photos.filter(p=>p.ownerId===id)].map(p=>p.id));const held=new Set<string>();for(const photo of msg.heldPhotos)if(allowed.has(photo))held.add(photo);this.delivered.set(id,held);}
+        // A ready request is also a receipt check. Always send the current
+        // state, even if it is identical to the last snapshot.
+        this.synced.delete(id);
         await this.sync(id); void this.distribute(id);
       }
+      else if(msg.type==='pass') this.applyPass(id,msg.roundId);
       else if(msg.type==='avatar') {this.applyAvatar(id,msg.path);}
       else if(msg.type==='write-prompt'||msg.type==='caption') {this.applyText(id,msg.type,msg.text,msg.roundId);}
       else if(msg.type==='skip-prompt') {this.applyPromptSkip(id,msg.roundId);}
@@ -216,10 +254,12 @@ export class GameController {
       } else throw new Error('Nachricht hier nicht erlaubt.');
     } else {
       if(id!==this.host)throw new Error('Nicht der Host.');
+      this.checkExpiry();
       if(msg.type==='display-sync'){
         if(this.state.role!=='DISPLAY')throw new Error('Falsche Ansicht.');
         if(this.state.game?.roundId!==msg.state.roundId||msg.state.phase==='result')this.clearPhotos();
         const previous=this.state.game;
+        this.cancelExpiry();
         const {countdown,...publicGame}=msg.state;
         if(!publicGame.reactionsEnabled){clearTimeout(this.reactionTimer);this.patch({reaction:null});}
         this.patch({game:{...publicGame,votes:{}},autoReveal:publicGame.autoReveal,you:this.session!.selfId,online:true,status:'',countdown});
@@ -229,6 +269,8 @@ export class GameController {
         if(msg.you!==this.session?.selfId)throw new Error('Spielerzuordnung ungültig.');
         const previous=this.state.game;
         if(previous?.roundId!==msg.game.roundId||msg.game.phase==='result')this.clearPhotos();
+        this.cancelExpiry();
+        if(msg.game.phase!=='submit'||msg.game.photos.some(p=>p.ownerId===msg.you)||msg.game.passed?.includes(msg.you)) this.clearPreview();
         if(!msg.game.reactionsEnabled){clearTimeout(this.reactionTimer);this.patch({reaction:null});}
         this.patch({game:msg.game,autoReveal:msg.game.autoReveal,you:msg.you,online:true,status:'',...(previous?.roundId!==msg.game.roundId?{countdown:0}:{})});
         if(previous?.phase!==msg.game.phase) {if(msg.game.phase==='prompt')this.deps.sound('prompt');if(msg.game.phase==='reveal')this.deps.sound('drumroll');if(msg.game.phase==='vote')this.deps.sound('voting');if(msg.game.phase==='result')this.deps.sound(isMatchOver(msg.game)?'gameover':'winner');}
@@ -274,29 +316,91 @@ export class GameController {
     if(direction==='send')return this.state.role==='PLAYER'&&visibility==='PRIVATE'&&g.phase==='submit';
     return visibility==='PUBLIC'&&(this.state.role==='DISPLAY'||g.mode==='REMOTE'||g.phase==='caption')&&photosFor(g,this.state.you).some(p=>p.id===meta.id);
   }
-  retry = async()=>{if(this.state.busy)return;this.clearError();if(this.session){await this.session.recover?.();if(this.state.role!=='HOST'&&this.state.online)await this.send(this.host,this.ready()).catch(()=>{});}else if(this.lastHost)await this.create(this.lastHost.name,this.lastHost.mode,this.lastHost.displayOnly,this.lastHost.avatar);else if(this.lastJoin)await this.join(this.lastJoin.name,this.lastJoin.code,this.lastJoin.role,this.lastJoin.hostKey,this.avatar);};
-  submit = async(file:File) => {
-    const game=this.state.game, epoch=this.epoch;
-    if(this.state.role==='DISPLAY'||!game||game.phase!=='submit'||this.state.busy||!this.state.online)return;
-    if(game.photos.some(p=>p.ownerId===this.state.you))return;
-    const roundId=game.roundId,signal=this.round.signal;this.patch({busy:true,error:'',progress:0,status:'Foto wird lokal verkleinert …'});
+  retry = async()=>{if(this.state.busy)return;this.clearError();if(this.session){await this.session.recover?.();if(this.state.role!=='HOST'&&this.host)await this.send(this.host,this.ready()).catch(()=>{});}else if(this.lastHost)await this.create(this.lastHost.name,this.lastHost.mode,this.lastHost.displayOnly,this.lastHost.avatar);else if(this.lastJoin)await this.join(this.lastJoin.name,this.lastJoin.code,this.lastJoin.role,this.lastJoin.hostKey,this.avatar);};
+  private clearPreview() {
+    this.previewStore.clear();
+    if(this.state.preview || this.state.uncertain)this.patch({preview:'',uncertain:false});
+  }
+  cancelPreview = () => {
+    if(!this.state.busy && !this.state.uncertain)this.clearPreview();
+  };
+  private canChoose() {
+    const {role,game,busy,online,you}=this.state;
+    return !!game && role!=='DISPLAY' && game.phase==='submit' && online && !busy &&
+      activePlayers(game).some(p=>p.id===you) && !game.photos.some(p=>p.ownerId===you) && !game.passed?.includes(you);
+  }
+  preparePhoto = async(file:File) => {
+    if(!this.canChoose() || this.state.uncertain)return;
+    const signal=this.round.signal;
+    this.clearPreview();
+    this.patch({busy:true,error:'',progress:0,status:'Foto wird lokal verkleinert …'});
     try {
-      // Keep one local submission per round. A lost acknowledgement retries
-      // the same photo/id instead of accumulating blobs or changing an accepted photo.
-      const blob=this.ownSubmission?.blob??await this.deps.process(file);
-      if(epoch!==this.epoch||signal.aborted||this.state.game?.roundId!==roundId)return;
-      const id=this.ownSubmission?.id??crypto.randomUUID();
-      if(this.state.role==='HOST') {const next=submitPhoto(this.state.game,'host',id);this.put(id,blob);this.publish(next);this.settleRound();}
-      else {
-        this.ownSubmission={id,blob};
+      const blob=await this.deps.process(file);
+      if(signal.aborted || this.state.game?.phase!=='submit' || !this.state.online)return;
+      const id=crypto.randomUUID();
+      this.previewStore.put(id,blob);
+      this.patch({preview:id,status:''});
+      return id;
+    } catch(e) { if(!signal.aborted)this.fail(e); }
+    finally { if(!signal.aborted)this.patch({busy:false}); }
+  };
+  previewUrl = (id:string) => this.previewStore.urls()[id];
+  checkReceipt = async() => {
+    if(!this.state.uncertain || !this.state.online || this.state.busy)return;
+    const signal=this.round.signal;
+    this.patch({busy:true,error:'',status:'Empfang wird geprüft …'});
+    try {
+      await this.send(this.host,this.ready());
+      if(signal.aborted)return;
+      // The sync handler clears the preview if the host already recorded it.
+      if(this.state.preview)this.patch({uncertain:false,status:'Kein Eingang bestätigt. Prüfe deine Auswahl.'});
+    } catch { if(!signal.aborted)this.patch({status:'Empfang noch unklar. Bitte erneut prüfen.'}); }
+    finally { if(!signal.aborted)this.patch({busy:false}); }
+  };
+  confirmPhoto = async(id:string) => {
+    if(!this.canChoose() || this.state.uncertain || this.state.preview!==id)return;
+    const blob=this.previewStore.getBlob(id);
+    if(!blob)return;
+    const game=this.state.game!,roundId=game.roundId,signal=this.round.signal;
+    this.patch({busy:true,progress:0,error:'',status:'Foto wird eingereicht …'});
+    try {
+      if(this.state.role==='HOST') {
+        const next=submitPhoto(game,'host',id);
+        this.put(id,blob);this.publish(next);this.settleRound();
+      } else {
         this.put(id,blob);
         const meta:PhotoMetadata={version:2,id,roundId,bytes:blob.size,mime:blob.type as PhotoMetadata['mime'],retained:true};
-        this.patch({status:'Foto wird direkt zum Host gesendet …'});
-        await transferPhoto(this.session!.photo,this.host,blob,meta,signal,n=>{if(epoch===this.epoch&&!signal.aborted)this.patch({progress:n});});
+        await transferPhoto(this.session!.photo,this.host,blob,meta,signal,n=>{
+          if(!signal.aborted)this.patch({progress:n});
+        });
       }
-      if(epoch===this.epoch&&!signal.aborted){this.patch({status:'Foto bestätigt! ✅',progress:100});this.deps.sound('submit');}
-    } catch(e){if(epoch===this.epoch&&!signal.aborted)this.fail(e);}
-    finally{if(epoch===this.epoch&&this.state.game?.roundId===roundId)this.patch({busy:false});}
+      if(!signal.aborted){
+        this.clearPreview();
+        this.patch({status:'Foto bestätigt! ✅',progress:100});
+        this.deps.sound('submit');
+      }
+    } catch(e) {
+      if(signal.aborted || this.state.preview!==id)return;
+      if(this.state.role==='HOST'){this.fail(e);return;}
+      this.photos.remove(id);
+      this.patch({images:this.photos.urls(),uncertain:true,busy:false});
+      await this.checkReceipt();
+    } finally { if(!signal.aborted)this.patch({busy:false}); }
+  };
+  private applyPass(id:string,roundId:string) {
+    const game=this.state.game;
+    if(!game || game.roundId!==roundId)throw new Error('Runde beendet.');
+    this.publish(passPhoto(game,id)); this.settleRound();
+  }
+  pass = async() => {
+    if(!this.canChoose() || this.state.uncertain)return;
+    const signal=this.round.signal,roundId=this.state.game!.roundId;
+    this.clearPreview();this.patch({busy:true});
+    try {
+      if(this.state.role==='HOST')this.applyPass('host',roundId);
+      else await this.send(this.host,{type:'pass',roundId});
+    } catch(e) { if(!signal.aborted)this.fail(e); }
+    finally { if(!signal.aborted)this.patch({busy:false}); }
   };
   private showReveal(force=false) {
     const game=this.state.game;if(!game||!['submit','caption'].includes(game.phase))return;
@@ -306,6 +410,7 @@ export class GameController {
     const game=this.state.game;if(this.state.role!=='HOST'||!game)return;
     if(['prompt','submit'].includes(game.phase)&&game.roundStyle!=='REVERSE'&&skipMajority(game)&&game.promptSkips<3){const next=replacePrompt(game,this.selectedPacks,this.used);this.used.push(next.prompt);this.publish(next);this.introducePrompt();}
     else if(game.phase==='write'&&activePlayers(game).length>0&&activePlayers(game).every(p=>game.suggestions[p.id])){this.publish(chooseWrittenPrompt(game));this.introducePrompt();}
+    else if(game.phase==='submit' && game.passed?.length && allSubmitted(game) && game.photos.length<2) this.skipCurrentRound();
     else if(game.phase==='submit'&&allSubmitted(game)&&game.photos.length>=2){if(game.roundStyle==='REVERSE'){const photos=game.photos.filter(p=>activePlayers(game).some(player=>player.id===p.ownerId));if(photos.length<2)return;this.publish(assignCaptions({...game,photos}));for(const p of activePlayers(this.state.game!))if(p.id!=='host')void this.distribute(p.id);}else this.showReveal();}
     else if(game.phase==='caption'&&allCaptioned(game)&&game.photos.filter(p=>p.caption).length>=2)this.showReveal();
   }
@@ -314,6 +419,21 @@ export class GameController {
     const epoch=this.epoch,roundId=this.state.game?.roundId;
     this.promptTimer=setTimeout(()=>{const game=this.state.game;if(epoch===this.epoch&&game&&game.roundId===roundId&&game.phase==='prompt')this.publish(openSubmissions(game));},4500);
   }
+  toggleShow = () => {
+    if(this.state.role!=='HOST'||this.state.game?.phase!=='reveal')return;
+    this.pausedByHost=this.state.autoReveal;
+    this.setAutoReveal(!this.pausedByHost);
+  };
+  discardNext = () => {
+    const {game,role,busy,autoReveal}=this.state;
+    if(!game||role!=='HOST'||game.phase!=='reveal'||busy||autoReveal)return;
+    const index=game.revealIndex+1, photo=game.photos[index];
+    if(!photo)return;
+    if(game.photos.length<=2){this.skipCurrentRound();return;}
+    this.photos.remove(photo.id);
+    this.patch({images:this.photos.urls()});
+    this.publish({...game,photos:game.photos.filter(p=>p.id!==photo.id)});
+  };
   private setAutoReveal = (enabled:boolean) => {
     this.patch({autoReveal:enabled});clearTimeout(this.revealTimer);
     if(enabled)this.scheduleReveal();
@@ -360,7 +480,7 @@ export class GameController {
       if(epoch!==this.epoch||signal.aborted||this.state.game?.phase!=='reveal')return;
       const next=nextReveal(this.state.game);this.publish(next);
       this.deps.sound(next.phase==='vote'?'voting':'camera');
-      if(next.phase==='reveal'){if(!await deliver())this.setAutoReveal(false);else this.patch({autoReveal:this.state.game!.autoReveal});}
+      if(next.phase==='reveal'){if(!await deliver())this.setAutoReveal(false);else if(!this.pausedByHost && this.state.game?.autoReveal)this.patch({autoReveal:true});}
     }catch(e){if(epoch===this.epoch&&!signal.aborted)this.fail(e);}
     finally{if(epoch===this.epoch&&!signal.aborted){this.patch({busy:false});this.scheduleReveal();}}
   };
@@ -444,7 +564,7 @@ export class GameController {
   };
   rematch = () => {
     if(this.state.role!=='HOST'||!this.state.game)return;
-    try{this.used=[];this.clearPhotos();this.publish(rematch(this.state.game));this.patch({status:'Neue Partie, neue Ausreden.',error:'',autoReveal:this.state.game!.autoReveal});}catch(e){this.fail(e);}
+    try{this.used=[];this.clearPhotos();this.publish({...rematch(this.state.game),screens:this.state.game.screens});this.patch({status:'Neue Partie, neue Ausreden.',error:'',autoReveal:this.state.game!.autoReveal});}catch(e){this.fail(e);}
   };
   begin = (packs:string[]) => {
     const game=this.state.game;if(!game||this.state.role!=='HOST'||this.state.countdown)return;
@@ -462,6 +582,7 @@ export class GameController {
   };
   remove = (id:string) => {
     if(this.state.role!=='HOST'||id==='host'||!this.state.game)return;
+    if(!['lobby','result'].includes(this.state.game.phase)) this.skipCurrentRound();
     const display=this.displays.has(id);this.displays.delete(id);this.updateDisplays();
     this.allowed.delete(id);this.delivered.delete(id);this.session?.room.getPeers()[id]?.close();
     if(display)return;

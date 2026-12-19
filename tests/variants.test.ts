@@ -19,7 +19,7 @@ it('zählt jede Stimme und vergibt den optionalen Bonus nur einmal',()=>{
  const noBonus=configureGame(base(),{winnerBonus:false});g=toVote(reveal(submissions(nextRound(noBonus,['classic'],[],()=>0))));g=castVote(g,'host','photo-b');g=finishVoting(g);expect(g.players.find(p=>p.id==='b')?.score).toBe(1);expect(()=>finishVoting(g)).toThrow();
 });
 it('behält Einreichungen und Stimmen bei Disconnect und beendet oder überspringt kontrolliert',()=>{
- let g=toVote(reveal(submissions(nextRound(base(),['classic'],[],()=>0))));g=castVote(g,'b','photo-host');g=castVote(g,'host','photo-b');g=disconnectPlayer(g,'c');expect(g.phase).toBe('result');expect(g.photos).toHaveLength(3);expect(g.votes.b).toBe('photo-host');
+ let g=toVote(reveal(submissions(nextRound(base(),['classic'],[],()=>0))));g=castVote(g,'b','photo-host');g=castVote(g,'host','photo-b');g=disconnectPlayer(g,'c');expect(g.phase).toBe('result');expect(g.photos).toEqual([]);expect(g.votes).toEqual({});expect(g.roundPoints.host).toBeGreaterThan(0);
  g=submissions(nextRound(base(),['classic'],[],()=>0));const points=g.players.map(p=>p.score);g=skipRound(g);expect(g.roundSkipped).toBe(true);expect(g.photos).toEqual([]);expect(g.players.map(p=>p.score)).toEqual(points);
 });
 it('sammelt eigene Prompts ohne andere Vorschläge im Gastzustand offenzulegen',()=>{

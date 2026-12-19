@@ -1,14 +1,8 @@
 export type Role = 'HOST' | 'PLAYER' | 'DISPLAY';
 export type GuestRole = Exclude<Role, 'HOST'>;
 export type DeviceIdentity = { id: string; publicKey: string; sign: (text: string) => Promise<string> };
-export function storedIdentity(role: GuestRole): string {
-  const key = role === 'DISPLAY' ? 'delete-this-display-id' : 'delete-this-player-id';
-  try {
-    const old = localStorage.getItem(key);
-    if (old && /^[\da-f-]{36}$/i.test(old)) return old;
-    const id = crypto.randomUUID(); localStorage.setItem(key, id); return id;
-  } catch { return crypto.randomUUID(); }
-}
+// A LobbySession retains its identity during reconnection. New joins start fresh.
+export function newGuestId(): string { return crypto.randomUUID(); }
 const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 const unhex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], s => parseInt(s, 16));
 /** Keys remain in RAM. A reload requires host approval; a temporary reconnect does not. */
@@ -23,19 +17,30 @@ export async function verifyIdentity(key: string, signature: string, text: strin
     return await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'}, publicKey, unhex(signature), new TextEncoder().encode(text));
   } catch { return false; }
 }
-export const NAME_KEY = 'delete-this-name';
-export function rememberedName(): string {
-  try { return localStorage.getItem(NAME_KEY) ?? ''; } catch { return ''; }
+export const NAME_KEY = 'delete-this-name-opt-in-v1';
+const LIFETIME = 30 * 24 * 60 * 60 * 1000;
+const legacy = ['delete-this-name','delete-this-player-id','delete-this-display-id'];
+export function clearSettings() {
+  try { for (const key of [...legacy, NAME_KEY]) localStorage.removeItem(key); } catch { /* Storage disabled */ }
 }
-/**
- * Start values for the name field. A previously stored name may be prefilled for this
- * session, but "Name merken" ALWAYS starts unticked (no pre-ticked consent, EuGH C-673/17
- * Planet49); without an active tick, saveName removes the stored name on create/join.
- */
+export function rememberedName(): string {
+  try {
+    const raw = localStorage.getItem(NAME_KEY);
+    if (!raw) return '';
+    const entry = JSON.parse(raw);
+    if (typeof entry?.name === 'string' && entry.name.length <= 30 &&
+        Number.isFinite(entry.expires) && entry.expires > Date.now()) return entry.name;
+  } catch { /* Ignore malformed or unavailable entries. */ }
+  clearSettings();
+  return '';
+}
 export function initialNameChoice(): { name: string; remember: false } {
+  try { for (const key of legacy) localStorage.removeItem(key); } catch { /* optional */ }
   return { name: rememberedName(), remember: false };
 }
-/** The display name is only stored when the player opts in ("Name merken"). */
 export function saveName(name: string, remember: boolean): void {
-  try { if (remember && name.trim()) localStorage.setItem(NAME_KEY, name.trim().slice(0, 30)); else localStorage.removeItem(NAME_KEY); } catch { /* optional */ }
+  if (!remember || !name.trim()) return clearSettings();
+  try {
+    localStorage.setItem(NAME_KEY, JSON.stringify({name:name.trim().slice(0,30), expires:Date.now()+LIFETIME}));
+  } catch { /* The game also works without storage. */ }
 }

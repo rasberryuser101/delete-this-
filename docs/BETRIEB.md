@@ -70,22 +70,16 @@ Ohne dieses Secret ist nur die monatliche Automatik inaktiv. `TURN_DAILY_LIMIT` 
 
 ### Status ablesen: `/api/status`
 
-Öffentlich, ohne Verbrauchszahlen und ohne Secrets, z. B. `{"turn":true,"paused":false,"reason":null,"monitor":"ok"}`.
+Öffentlich, ohne Verbrauchszahlen und ohne Secrets, z. B. `{"turn":true,"relayAvailable":true,"paused":false,"reason":null,"monitor":"ok"}`.
 
 | Feld | Bedeutung |
 | --- | --- |
 | `paused` | `true` = neue Lobbys und TURN sind gesperrt |
 | `reason` | `null`, `"monthly-limit"` (Monatsgrenze erreicht) oder `"manual"` (`KILL_SWITCH`) |
-| `monitor` | `"ok"` letzte Abfrage erfolgreich · `"no-token"` kein `CF_ANALYTICS_TOKEN` gesetzt · `"pending"` in diesem Monat noch keine erfolgreiche Abfrage · `"failing"` sechs oder mehr Abfragen in Folge fehlgeschlagen |
+| `monitor` | `ok` aktuelle Messung · `no-token` Token fehlt · `pending` noch keine Messung im UTC-Monat · `delayed` ein Messfehler · `failing` mindestens zwei Fehler in Folge · `stale` letzter Erfolg mindestens zwei Stunden alt oder Zeitstempel ungültig |
+| `relayAvailable` | Bei konfigurierten TURN-Schlüsseln gibt dieses Feld an, ob die Kostenbremse neue Zugänge zulässt. Weitere Limits gelten zusätzlich. |
 
-### Wenn die Analytics-Abfrage scheitert
-
-Bewusste Entscheidung: **weiterlaufen, nicht still abschalten.** Ein Ausfall der Analytics-API oder ein abgelaufener Token soll nicht monatelang unbemerkt das Spiel abdrehen. Stattdessen:
-
-- Jede fehlgeschlagene Abfrage zählt mit; ab sechs Fehlschlägen in Folge (≈ 6 Stunden) zeigt `/api/status` `"monitor":"failing"`, und der Worker schreibt eine kurze Warnung ohne Zahlen oder Token ins Log (sichtbar mit `npx wrangler tail`).
-- Eine bereits gesetzte Monatspause bleibt bestehen.
-- Als zweite Schranke bleibt `TURN_DAILY_LIMIT` = 500 aktiv: höchstens 500 TURN-Zugangsausgaben pro festem 24-Stunden-Fenster für die gesamte Installation. Ein Spielabend mit 8 Personen braucht je nach Dauer grob 10 bis 100 davon (eine pro Gerät und Verbindungsaufbau, Erneuerung alle 20 Minuten).
-- Wer lieber „im Zweifel aus“ möchte: bei `"failing"` per `KILL_SWITCH` = `1` abschalten.
+Neue TURN-Zugänge erfordern eine erfolgreiche Messung im laufenden UTC-Monat, die weniger als zwei Stunden alt ist. Ein einzelner Fehler bei frischem Messwert wird toleriert. Bei zwei Fehlern pausiert die Ausgabe bis zur nächsten erfolgreichen Messung. Das betrifft auch den Monatswechsel bis zur ersten Messung. Direktverbindungen bleiben bei reinen Messproblemen möglich. Bestehende Verbindungen können weiterhin Kosten verursachen.
 
 ### Ehrlicher Hinweis
 

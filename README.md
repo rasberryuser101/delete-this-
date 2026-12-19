@@ -1,5 +1,11 @@
 # Delete That!
 
+**7.3.0 – vor dem Cloudflare-Update**
+
+- `IP_HASH_SALT` vorab setzen. Für TURN zusätzlich `CF_ANALYTICS_TOKEN` und die stündliche Messung prüfen. Bis zur ersten erfolgreichen Messung im UTC-Monat sind nur Direktverbindungen möglich. Details in [Betrieb](docs/BETRIEB.md).
+- Nach dem Update alle Tabs neu laden und eine neue Lobby öffnen. Das Verbindungsprotokoll hat sich geändert.
+- `vercel.json` deaktiviert automatische Git-Deployments für diesen Stand. Frühere Deployments und die alte Git-Anbindung separat im Vercel-Konto prüfen und stilllegen.
+
 **7.2.2 – neues Pflicht-Secret `IP_HASH_SALT`:** Vor dem Deploy dieser Version im Cloudflare-Dashboard unter **Workers & Pages → delete-this → Settings → Variables & Secrets** ein Secret `IP_HASH_SALT` mit einem langen Zufallswert anlegen (z. B. Ausgabe von `openssl rand -hex 32`). Ohne dieses Secret lehnt der Worker das Erstellen von Lobbys und das Beitreten mit einer Fehlermeldung ab (siehe unten).
 
 **Verbindungsfix 7.2.1:** Der Relay-Abruf akzeptiert freigegebene Geräte auch dann, wenn HTTP und WebSocket unterschiedliche IP-Adressen verwenden. Zugangsticket, aktive Lobby-Freigabe und Missbrauchslimits bleiben erforderlich. Nach dem Update beide Geräte neu laden und eine neue Lobby erstellen. Alte Tabs bekommen beim Verbindungsaufbau einen klaren Hinweis zum Neuladen.

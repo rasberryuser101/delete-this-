@@ -8,5 +8,10 @@ export class PhotoStore {
   }
   getBlob(id:string): Blob | undefined { return this.photos.get(id)?.blob; }
   urls(): Record<string,string> { return Object.fromEntries([...this.photos].map(([id,photo])=>[id,photo.url])); }
+  remove(id:string) {
+    const photo=this.photos.get(id);
+    if(photo) URL.revokeObjectURL(photo.url);
+    this.photos.delete(id);
+  }
   clear(): void { this.photos.forEach(photo=>URL.revokeObjectURL(photo.url)); this.photos.clear(); }
 }

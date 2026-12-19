@@ -60,12 +60,28 @@ describe('Name merken', () => {
     saveName('x'.repeat(40), true); expect(rememberedName()).toHaveLength(30);
   });
   it('startet immer ohne Häkchen, auch wenn schon ein alter Name gespeichert ist (Planet49)', () => {
-    const store = new Map<string, string>([[NAME_KEY, 'Alter Name']]);
+    const store = new Map<string, string>();
     vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); }, removeItem: (k: string) => { store.delete(k); } });
+    saveName('Alter Name',true);
     const start = initialNameChoice();
     expect(start).toEqual({ name: 'Alter Name', remember: false });
     // Spiel erstellen/beitreten ohne aktives Häkchen entfernt den alten Namen.
     saveName(start.name, start.remember); expect(store.has(NAME_KEY)).toBe(false);
     store.clear(); expect(initialNameChoice()).toEqual({ name: '', remember: false });
   });
+});
+
+it('verwirft alte Kennungen und ungefragt gespeicherte Namen. Ein Opt-in läuft ab', () => {
+  const old = ['delete-this-name','delete-this-player-id','delete-this-display-id'];
+  const store = new Map(old.map(key => [key, 'legacy']));
+  vi.stubGlobal('localStorage',{getItem:(k:string)=>store.get(k),setItem:(k:string,v:string)=>store.set(k,v),removeItem:(k:string)=>store.delete(k)});
+  vi.useFakeTimers();
+  try {
+    expect(initialNameChoice().name).toBe('');
+    expect(store.size).toBe(0);
+    saveName('Test', true);
+    vi.advanceTimersByTime(30 * 86400000);
+    expect(rememberedName()).toBe('');
+    expect(store.size).toBe(0);
+  } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
 });

@@ -11,6 +11,7 @@ export interface Game {
   phase: Phase; mode: Mode; style: GameStyle; mixStyles: RoundStyle[]; roundStyle: RoundStyle; winnerBonus: boolean;
   hideScores: boolean; reactionsEnabled: boolean; reactionSounds: boolean; autoReveal: boolean;
   roundLimit: RoundLimit; round: number; roundId: string; prompt: string; pack: PackLabel | null;
+  passed?: string[]; screens?: string[];
   players: Player[]; photos: Photo[]; votes: Record<string, string>; winnerId: string | null; revealIndex: number;
   suggestions: Record<string,string>; assignments: Record<string,string>; skipVotes: string[]; promptSkips: number;
   roundPoints: Record<string,number>; roundSkipped: boolean;
@@ -39,7 +40,7 @@ export function nextRound(game:Game,packs:string[],used:string[],random=Math.ran
   if(game.round>=game.roundLimit)throw new Error('Die Partie ist beendet. Startet eine Revanche in der Lobby.');
   const roundStyle:RoundStyle=game.style==='MIX'?game.mixStyles[Math.min(game.mixStyles.length-1,Math.floor(random()*game.mixStyles.length))]:game.style;
   const selected=roundStyle==='CLASSIC'?pickPrompt(packs,used,random):null;
-  return {...game,phase:roundStyle==='CUSTOM'?'write':'prompt',roundStyle,round:game.round+1,roundId:crypto.randomUUID(),prompt:selected?.text??(roundStyle==='REVERSE'?'Erst das Foto. Dann die frechste Bildunterschrift.':'Eure eigenen Prompts sind dran.'),pack:selected?.pack??{id:roundStyle.toLowerCase(),title:roundStyle==='REVERSE'?'Reverse':'Eigene Prompts',icon:roundStyle==='REVERSE'?'↔':'✎'},photos:[],votes:{},winnerId:null,revealIndex:-1,suggestions:{},assignments:{},skipVotes:[],promptSkips:0,roundPoints:{},roundSkipped:false};
+  return {...game,phase:roundStyle==='CUSTOM'?'write':'prompt',roundStyle,round:game.round+1,roundId:crypto.randomUUID(),passed:[],prompt:selected?.text??(roundStyle==='REVERSE'?'Erst das Foto. Dann die frechste Bildunterschrift.':'Eure eigenen Prompts sind dran.'),pack:selected?.pack??{id:roundStyle.toLowerCase(),title:roundStyle==='REVERSE'?'Reverse':'Eigene Prompts',icon:roundStyle==='REVERSE'?'↔':'✎'},photos:[],votes:{},winnerId:null,revealIndex:-1,suggestions:{},assignments:{},skipVotes:[],promptSkips:0,roundPoints:{},roundSkipped:false};
 }
 export function openSubmissions(game:Game):Game {
   if(game.phase!=='prompt')throw new Error('Zuerst den Prompt lesen.');
@@ -56,10 +57,16 @@ export function chooseWrittenPrompt(game:Game,random=Math.random):Game {
   return {...game,phase:'prompt',prompt:texts[Math.min(texts.length-1,Math.floor(random()*texts.length))]};
 }
 export function submitPhoto(game:Game,ownerId:string,photoId:string):Game {
-  if(game.phase!=='submit'||!activePlayers(game).some(p=>p.id===ownerId)||game.photos.some(p=>p.ownerId===ownerId||p.id===photoId))throw new Error('Foto kann in dieser Runde nicht eingereicht werden.');
+  if(game.phase!=='submit'||game.passed?.includes(ownerId)||!activePlayers(game).some(p=>p.id===ownerId)||game.photos.some(p=>p.ownerId===ownerId||p.id===photoId))throw new Error('Foto kann in dieser Runde nicht eingereicht werden.');
   return {...game,photos:[...game.photos,{id:photoId,ownerId}]};
 }
-export const allSubmitted = (game:Game) => activePlayers(game).every(p=>game.photos.some(photo=>photo.ownerId===p.id));
+export function passPhoto(game:Game, id:string): Game {
+  if(game.phase!=='submit'||!activePlayers(game).some(p=>p.id===id)||game.photos.some(p=>p.ownerId===id))
+    throw new Error('Aussetzen ist jetzt nicht mehr möglich.');
+  if(game.passed?.includes(id)) return game;
+  return {...game,passed:[...(game.passed??[]), id]};
+}
+export const allSubmitted = (game:Game) => activePlayers(game).every(p=>game.passed?.includes(p.id)||game.photos.some(photo=>photo.ownerId===p.id));
 export function assignCaptions(game:Game,random=Math.random):Game {
   if(game.phase!=='submit'||game.roundStyle!=='REVERSE'||game.photos.length<2)throw new Error('Reverse braucht mindestens zwei Fotos.');
   const photos=shuffle(game.photos,random);
@@ -87,6 +94,12 @@ export function nextReveal(game:Game):Game {
 }
 export const visiblePhotos = (game:Game) => game.phase==='reveal'?game.photos.slice(0,game.revealIndex+1):game.phase==='vote'?game.photos:[];
 export const photosFor = (game:Game,id:string) => game.phase==='caption'?game.photos.filter(p=>p.id===game.assignments[id]):visiblePhotos(game);
+// The leaderboard only needs scores and a winner. Drop private round content
+// before the result is stored, serialized or shared with a late arrival.
+function endRound(game:Game): Game {
+  return {...game,phase:'result',photos:[],prompt:'',pack:null,votes:{},suggestions:{},
+    assignments:{},skipVotes:[],passed:[],revealIndex:-1};
+}
 export function finishVoting(game:Game,random=Math.random):Game {
   if(game.phase!=='vote')throw new Error('Gerade läuft keine Abstimmung.');
   const counts=new Map(game.photos.map(p=>[p.id,0]));
@@ -96,7 +109,7 @@ export function finishVoting(game:Game,random=Math.random):Game {
   const roundPoints:Record<string,number>={};
   for(const photo of game.photos){const id=scoringOwner(photo);roundPoints[id]=(roundPoints[id]??0)+(counts.get(photo.id)??0);}
   if(winnerId&&game.winnerBonus)roundPoints[winnerId]=(roundPoints[winnerId]??0)+1;
-  return {...game,phase:'result',winnerId,roundPoints,players:game.players.map(p=>({...p,score:p.score+(roundPoints[p.id]??0)}))};
+  return {...endRound(game),winnerId,roundPoints,players:game.players.map(p=>({...p,score:p.score+(roundPoints[p.id]??0)}))};
 }
 export const canVote = (game:Game,id:string) => activePlayers(game).some(p=>p.id===id)&&game.photos.some(p=>scoringOwner(p)!==id);
 export function castVote(game:Game,voterId:string,photoId:string,random=Math.random):Game {
@@ -112,7 +125,7 @@ export function disconnectPlayer(game:Game,id:string,random=Math.random):Game {
 }
 export function skipRound(game:Game):Game {
   if(['lobby','result'].includes(game.phase))throw new Error('Keine laufende Runde.');
-  return {...game,phase:'result',photos:[],votes:{},assignments:{},suggestions:{},skipVotes:[],winnerId:null,roundPoints:{},roundSkipped:true,revealIndex:-1};
+  return {...endRound(game),winnerId:null,roundPoints:{},roundSkipped:true};
 }
 export function voteToSkip(game:Game,id:string):Game {
   if(!['prompt','submit'].includes(game.phase)||game.roundStyle==='REVERSE'||game.promptSkips>=3||!activePlayers(game).some(p=>p.id===id))throw new Error('Dieser Prompt kann nicht übersprungen werden.');
@@ -124,9 +137,10 @@ export function replacePrompt(game:Game,packs:string[],used:string[],random=Math
   const texts=Object.values(game.suggestions).filter(t=>t!==game.prompt);
   const fresh=texts.filter(t=>!used.includes(t)),choices=fresh.length?fresh:texts;
   const selected=game.roundStyle==='CUSTOM'?{text:choices.length?choices[Math.min(choices.length-1,Math.floor(random()*choices.length))]:game.prompt,pack:game.pack}:pickPrompt(packs,used,random);
-  return {...game,phase:'prompt',roundId:crypto.randomUUID(),prompt:selected.text,pack:selected.pack,photos:[],votes:{},assignments:{},skipVotes:[],promptSkips:game.promptSkips+1,revealIndex:-1};
+  return {...game,phase:'prompt',roundId:crypto.randomUUID(),passed:[],prompt:selected.text,pack:selected.pack,photos:[],votes:{},assignments:{},skipVotes:[],promptSkips:game.promptSkips+1,revealIndex:-1};
 }
 export function viewFor(game:Game,viewerId:string):Game {
+  if (game.phase==='result') game=endRound(game);
   const visible=new Set(visiblePhotos(game).map(p=>p.id));
   const hidden=game.hideScores&&!isMatchOver(game);
   return {...game,players:game.players.map(p=>({...p,...(hidden?{score:0}:{})})),roundPoints:hidden?{}:game.roundPoints,suggestions:game.suggestions[viewerId]?{[viewerId]:game.suggestions[viewerId]}:{},assignments:game.assignments[viewerId]?{[viewerId]:game.assignments[viewerId]}:{},photos:game.photos.map(photo=>({...photo,ownerId:photo.ownerId===viewerId?viewerId:'hidden',...(photo.authorId?{authorId:photo.authorId===viewerId?viewerId:'hidden'}:{}),...(!visible.has(photo.id)&&game.phase!=='result'&&game.assignments[viewerId]!==photo.id?{caption:undefined}:{})})),votes:Object.fromEntries(Object.keys(game.votes).map(id=>[id,'cast']))};

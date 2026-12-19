@@ -1,4 +1,4 @@
-import { makeIdentity, storedIdentity, verifyIdentity, type DeviceIdentity, type Role } from './identity';
+import { makeIdentity, newGuestId, verifyIdentity, type DeviceIdentity, type Role } from './identity';
 import { parseNetwork, type NetworkControl } from './networkProtocol';
 import { PhotoChannel } from './photoChannel';
 import { ControlChannel } from './controlChannel';
@@ -6,7 +6,7 @@ import { withDeadline, type PhotoAction, type PhotoMetadata } from './transfer';
 import type { RequestAction } from './actions';
 export { parsePhotoMetadata } from './transfer';
 
-export const BUILD = '7.2.2';
+export const BUILD = '7.3.0';
 export const CONNECTION_ERROR = 'Lobby nicht gefunden oder Verbindung fehlgeschlagen. Link prüfen und erneut versuchen.';
 export const NETWORK_ERROR = 'Verbindung fehlgeschlagen. Internet prüfen und erneut versuchen.';
 export const HOST_CONNECTION_ERROR = 'Die Lobby konnte nicht geöffnet werden. Internet-/VPN-/Inhaltsblocker-Einstellungen prüfen und erneut versuchen.';
@@ -80,7 +80,7 @@ function validIce(value: unknown): value is RTCIceServer[] {
 
 export async function createLobbySession(options: LobbyOptions): Promise<LobbySession> {
   if (!globalThis.isSecureContext || typeof RTCPeerConnection === 'undefined' || typeof WebSocket === 'undefined') throw new Error('Bitte die HTTPS-Seite in Safari oder Chrome öffnen.');
-  const identity = options.identity ?? await makeIdentity(options.role === 'HOST' ? 'host' : storedIdentity(options.role));
+  const identity = options.identity ?? await makeIdentity(options.role === 'HOST' ? 'host' : newGuestId());
   const lobby = new CloudflareLobby(options, identity);
   try { await withDeadline(() => lobby.start(), 20_000, options.signal); return lobby.session; }
   catch (e) { await lobby.session.room.leave(); throw e instanceof Error ? e : new Error(NETWORK_ERROR); }
@@ -149,9 +149,12 @@ export class CloudflareLobby {
       const url = new URL(`/api/lobby/${normalizeRoomCode(this.options.code)}`, location.origin);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       url.searchParams.set('role', this.options.role === 'HOST' ? 'HOST' : 'GUEST');
-      url.searchParams.set('protocol', '2');
-      if (this.hostToken) url.searchParams.set('ticket', this.hostToken);
-      const ws = new WebSocket(url); this.ws = ws;
+      url.searchParams.set('protocol', '3');
+      // Only the fixed subprotocol is echoed. Never put the reconnect credential in URLs.
+      const ws = this.hostToken
+        ? new WebSocket(url, ['dt-v3', 'resume.' + this.hostToken])
+        : new WebSocket(url);
+      this.ws = ws;
       let welcomed = false;
       let failed = false;
       const fail = () => {

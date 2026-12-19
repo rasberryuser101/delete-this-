@@ -7,15 +7,16 @@ export const DEFAULT_STOP_GB = 950;
 /** Never allow a stop above the 1,000 GB free tier, even if misconfigured. */
 export const MAX_STOP_GB = 1000;
 /** Consecutive failed hourly checks before the monitor reports "failing". */
-export const FAILURE_ALERT_AFTER = 6;
+export const FAILURE_ALERT_AFTER = 2;
+const MAX_AGE = 2 * 3_600_000;
 export const PAUSE_MESSAGE = 'Das Spiel ist diesen Monat pausiert, weil das Kostenlimit erreicht ist. Ab dem 1. des nächsten Monats geht es automatisch weiter.';
 export const MANUAL_MESSAGE = 'Das Spiel ist vom Betreiber vorübergehend abgeschaltet. Bitte später erneut versuchen.';
 export const TURN_PAUSE_MESSAGE = 'Fotoverbindung über Relay ist diesen Monat pausiert (Kostenlimit erreicht). Direkte Verbindungen funktionieren weiterhin.';
 
 export type GuardEnv = { KILL_SWITCH?: string; TURN_MONTHLY_STOP_GB?: string; CF_ANALYTICS_TOKEN?: string; CF_ACCOUNT_ID?: string };
-export type Monitor = 'ok' | 'no-token' | 'failing' | 'pending';
+export type Monitor = 'ok' | 'no-token' | 'failing' | 'pending' | 'delayed' | 'stale';
 /** Persisted in the RateGate Durable Object instance "cost-guard". */
-export type GuardState = { month: string; paused: boolean; failures: number; monitor: Monitor; egressBytes?: number; checkedAt?: number };
+export type GuardState = { month: string; paused: boolean; failures: number; monitor: Monitor; egressBytes?: number; checkedAt?: number; lastSuccess?: number };
 export type CheckResult = { ok: true; egressBytes: number } | { ok: false; reason: 'no-token' | 'error' };
 export type Verdict = { paused: boolean; reason: 'manual' | 'monthly-limit' | null };
 
@@ -42,21 +43,34 @@ export function verdict(stored: GuardState | undefined, now: number, env: GuardE
 export function nextState(prev: GuardState | undefined, now: number, result: CheckResult, env: GuardEnv): GuardState {
   const base = prev && prev.month === monthKey(now) ? prev : freshState(now);
   if (result.ok) {
-    return { month: base.month, paused: base.paused || result.egressBytes >= stopBytes(env), failures: 0, monitor: 'ok', egressBytes: result.egressBytes, checkedAt: now };
+    return { month: base.month, paused: base.paused || result.egressBytes >= stopBytes(env), failures: 0, monitor: 'ok', egressBytes: result.egressBytes, lastSuccess: now, checkedAt: now };
   }
   if (result.reason === 'no-token') return { ...base, failures: 0, monitor: 'no-token', checkedAt: now };
   const failures = base.failures + 1;
-  // Fail-open on analytics outages: keep the game running (TURN_DAILY_LIMIT
-  // still caps credential issues); report "failing" after six hours in a row.
-  return { ...base, failures, monitor: failures >= FAILURE_ALERT_AFTER ? 'failing' : base.monitor === 'no-token' ? 'pending' : base.monitor, checkedAt: now };
+  return { ...base, failures, monitor: failures >= FAILURE_ALERT_AFTER ? 'failing' : 'delayed', checkedAt: now };
 }
 
-/** Status shown publicly: no usage numbers, no secrets. */
+/** A missing cron trigger must not leave the monitor green forever. */
+export function monitorStatus(stored: GuardState | undefined, now: number, env: GuardEnv): Monitor {
+  if (!env.CF_ANALYTICS_TOKEN?.trim()) return 'no-token';
+  if (!stored || stored.month !== monthKey(now)) return 'pending';
+  if (stored.failures >= FAILURE_ALERT_AFTER) return 'failing';
+  // Support states written before lastSuccess was added, but only on a successful check.
+  const last = stored.lastSuccess ?? (stored.monitor === 'ok' ? stored.checkedAt : undefined);
+  if (last !== undefined && (now - last >= MAX_AGE || last > now)) return 'stale';
+  if (stored.failures) return 'delayed';
+  return last === undefined ? 'pending' : 'ok';
+}
+
+export function relayAllowed(stored: GuardState | undefined, now: number, env: GuardEnv) {
+  if (verdict(stored,now,env).paused) return false;
+  const status = monitorStatus(stored,now,env);
+  return status === 'ok' || (status === 'delayed' && stored?.lastSuccess !== undefined);
+}
+
 export function publicStatus(stored: GuardState | undefined, now: number, env: GuardEnv) {
   const v = verdict(stored, now, env);
-  const sameMonth = stored && stored.month === monthKey(now);
-  const monitor: Monitor = !env.CF_ANALYTICS_TOKEN ? 'no-token' : sameMonth ? stored.monitor : 'pending';
-  return { paused: v.paused, reason: v.reason, monitor };
+  return { ...v, monitor: monitorStatus(stored,now,env) };
 }
 
 const ACCOUNT = /^[a-f\d]{32}$/;
